@@ -26,21 +26,31 @@ def decorrelation_temporal_model(t, gamma_0, gamma_inf, tau):
     return gamma_inf + (gamma_0 - gamma_inf) * np.exp(-t / tau)
 
 
-def decorrelation_temporal_model_snow(t, swe, inc, gamma_0, gamma_inf, tau, k, s0, p):
+def decorrelation_temporal_model_snow(t, swe, inc, gamma_0, gamma_inf, tau, k, s0, p, model):
     """
     The decay model with a snow term.
 
     swe : snow water equivalent of the pair (``k`` and ``s0`` carry its units)
     inc : local incidence angle in DEGREES (converted to radians here)
     """
-    return (decorrelation_temporal_model(t, gamma_0, gamma_inf, tau)
-            * gamma_snow(swe, inc, k, s0, p))
+    if model == 'julia': 
+        return (decorrelation_temporal_model(t, gamma_0, gamma_inf, tau)
+            * decorrelation_snow_model_julia(swe, inc, k, s0, p))
+    elif model == 'zach': 
+        return (decorrelation_temporal_model(t, gamma_0, gamma_inf, tau)
+            * decorrelation_snow_model_zach(swe, inc, k, s0, p))
 
-def gamma_snow(swe, theta, k=100, s0=5, p=5):
+def decorrelation_snow_model_julia(swe, theta, k=100, s0=5, p=5):
     a = np.cos(np.deg2rad(theta) / 2.0) 
     w = 1.0 - np.exp(-swe / s0) 
-    # w = 1
-    return np.exp(-swe / k) * (a ** (p * w)) 
+    s = np.exp(-swe / k) # exponential 
+    return s * (a ** (p * w)) 
+
+def decorrelation_snow_model_zach(std_swe, mean_swe, std_theta, mean_theta, k=100, s0=5, p=5):
+    l = 24
+    s1 = np.exp((-1/2) * (2*np.pi/l) * std_swe * ((1.59 + mean_theta ** (5/2)) ** 2))
+    s2 = np.exp((-1/2) * (2*np.pi/l) * std_theta * mean_swe * ((1.59 + mean_theta ** (5/2)) ** 2))
+    return s1 * s2
 
 # ---------------------------------------------------------------------------------------------------------------
 # Goodness of fit. ``y`` is the observation and ``y_hat`` the model; all return a float, NaN if undefined.
