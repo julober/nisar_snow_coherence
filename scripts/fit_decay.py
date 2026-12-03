@@ -14,7 +14,7 @@ The date window and ``--max-days`` are applied to every track: a pair is kept if
 ``--start-date``, its secondary start is on or before ``--end-date`` and (if given) it spans at most ``--max-days``.
 
 Models (``--model``, default temporal): ``temporal`` is the decay model alone; ``julia`` and ``zach`` multiply it by
-a snow factor (``taus.SNOW_MODELS``). Each snow model reads its inputs from files, one flag group per input:
+a snow factor (``models.SNOW_MODELS``). Each snow model reads its inputs from files, one flag group per input:
     per-pair inputs (swe, std_swe, mean_swe): ``--<name>-zarr`` (one store per track, same order as ``--zarr``) and
         ``--<name>-var``. The stores need a (pair, y, x) variable with ``start`` / ``end`` coords on the same x/y grid;
         its pairs are matched to the coherence pairs by their dates. SWE is in mm (the change in SWE over the pair).
@@ -49,7 +49,7 @@ import rioxarray
 
 # Allow `python scripts/fit_decay.py` from the repo root.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.taus import (BASE_MAPS, METRICS, MODELS, SNOW_BOUNDS, SNOW_DEFAULTS, SNOW_MAPS, SNOW_METRICS,  # noqa: E402
+from scripts.models import (BASE_MAPS, METRICS, MODELS, SNOW_BOUNDS, SNOW_DEFAULTS, SNOW_MAPS, SNOW_METRICS,  # noqa: E402
                           SNOW_MODELS, get_taus_spatial, model_maps)
 
 logger = logging.getLogger(__name__)
