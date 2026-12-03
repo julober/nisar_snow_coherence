@@ -1,7 +1,13 @@
 ## ADAPTED FROM https://github.com/ZachHoppinen/uavsar-coherence/
 """
-Temporal coherence decay model, gamma(t) = gamma_inf + (gamma_0 - gamma_inf) * exp(-t / tau), fit per pixel, and a
-snow version of it that multiplies by ``gamma_snow(swe, inc, k, s0, p)``.
+Temporal coherence decay model, gamma(t) = gamma_inf + (gamma_0 - gamma_inf) * exp(-t / tau), fit per pixel, and snow
+versions of it that multiply by a snow decorrelation factor. Two snow models are available (``SNOW_MODELS``):
+
+    'julia'  factor(swe, theta; k, s0, p)       swe = change in SWE of the pair (mm), theta = local incidence (deg)
+    'zach'   factor(std_swe, mean_swe, std_theta, mean_theta)    no free parameters; SWE in mm, angles in degrees
+
+SWE is always in mm and angles are always passed in DEGREES; the models convert to radians themselves. Pairs where a
+SWE input is negative (net melt) are not used in the fit.
 
 Changes from the original: gamma_0 is tunable (fixed at 1 by default; pass ``gamma_0=None`` to fit it), gamma_inf is
 fit by default (pass a number to fix it), the bounds of gamma_inf and tau are separate, a pixel is fit on its valid
@@ -15,10 +21,14 @@ from scipy.optimize import curve_fit
 GAMMA_0_GUESS = 0.9
 GAMMA_INF_GUESS = 0.3
 
-# Snow parameters: the value used when fixed (and the start value when fit; same as the gamma_snow defaults), and the
-# bounds used when fit. k and s0 divide swe so they must stay > 0; their units follow the units of swe.
+# Parameters of the 'julia' snow model: the value used when fixed (and the start value when fit; same as the
+# decorrelation_snow_model_julia defaults), and the bounds used when fit. k and s0 divide swe so they must stay > 0;
+# their units follow the units of swe (mm).
 SNOW_DEFAULTS = {'k': 100, 's0': 5, 'p': 5}
 SNOW_BOUNDS = {'k': (1, 1e3), 's0': (0.1, 50), 'p': (0, 20)}
+
+# NISAR L-band wavelength in mm (~24 cm), so that the 'zach' phase term is in the same units as swe.
+WAVELENGTH_MM = 240.0
 
 
 def decorrelation_temporal_model(t, gamma_0, gamma_inf, tau):
@@ -26,31 +36,70 @@ def decorrelation_temporal_model(t, gamma_0, gamma_inf, tau):
     return gamma_inf + (gamma_0 - gamma_inf) * np.exp(-t / tau)
 
 
-def decorrelation_temporal_model_snow(t, swe, inc, gamma_0, gamma_inf, tau, k, s0, p, model):
-    """
-    The decay model with a snow term.
-
-    swe : snow water equivalent of the pair (``k`` and ``s0`` carry its units)
-    inc : local incidence angle in DEGREES (converted to radians here)
-    """
-    if model == 'julia': 
-        return (decorrelation_temporal_model(t, gamma_0, gamma_inf, tau)
-            * decorrelation_snow_model_julia(swe, inc, k, s0, p))
-    elif model == 'zach': 
-        return (decorrelation_temporal_model(t, gamma_0, gamma_inf, tau)
-            * decorrelation_snow_model_zach(swe, inc, k, s0, p))
-
 def decorrelation_snow_model_julia(swe, theta, k=100, s0=5, p=5):
-    a = np.cos(np.deg2rad(theta) / 2.0) 
-    w = 1.0 - np.exp(-swe / s0) 
-    s = np.exp(-swe / k) # exponential 
-    return s * (a ** (p * w)) 
+    """
+    Snow factor in [0, 1]: exp(-swe / k) * cos(theta / 2) ** (p * (1 - exp(-swe / s0))).
 
-def decorrelation_snow_model_zach(std_swe, mean_swe, std_theta, mean_theta, k=100, s0=5, p=5):
-    l = 24
-    s1 = np.exp((-1/2) * (2*np.pi/l) * std_swe * ((1.59 + mean_theta ** (5/2)) ** 2))
-    s2 = np.exp((-1/2) * (2*np.pi/l) * std_theta * mean_swe * ((1.59 + mean_theta ** (5/2)) ** 2))
+    swe : change in snow water equivalent of the pair, mm (must be >= 0; a negative value gives a factor above 1)
+    theta : local incidence angle, DEGREES
+    """
+    a = np.cos(np.deg2rad(theta) / 2.0)
+    w = 1.0 - np.exp(-swe / s0)
+    s = np.exp(-swe / k)  # exponential
+    return s * (a ** (p * w))
+
+
+def decorrelation_snow_model_zach(std_swe, mean_swe, std_theta, mean_theta):
+    """
+    Snow factor in [0, 1] from the sub-pixel variability of the snow and of the incidence angle (no free parameters).
+
+    std_swe, mean_swe : std and mean of the change in SWE of the pair within the pixel, mm
+    std_theta, mean_theta : std and mean of the local incidence angle within the pixel, DEGREES (converted to radians
+        here, because the (1.59 + theta ** 2.5) term needs radians)
+    """
+    theta = np.deg2rad(mean_theta)
+    f = (1.59 + theta ** (5 / 2)) ** 2  # only this bracket is squared
+    k_phase = 2 * np.pi / WAVELENGTH_MM
+    s1 = np.exp(-0.5 * k_phase * std_swe * f)
+    s2 = np.exp(-0.5 * k_phase * np.deg2rad(std_theta) * mean_swe * f)
     return s1 * s2
+
+
+# Registry of the snow models. ``covariates`` maps each input of ``func`` to 'pair' (one value per pair and pixel,
+# shape (n_pairs, ny, nx)) or 'static' (one value per pixel, shape (ny, nx)); ``params`` are the fittable parameters
+# (keys of SNOW_DEFAULTS); ``nonneg`` are the inputs where a negative value means the pair is left out of the fit.
+SNOW_MODELS = {
+    'julia': {'func': decorrelation_snow_model_julia, 'covariates': {'swe': 'pair', 'theta': 'static'},
+              'params': ('k', 's0', 'p'), 'nonneg': ('swe',)},
+    'zach': {'func': decorrelation_snow_model_zach,
+             'covariates': {'std_swe': 'pair', 'mean_swe': 'pair', 'std_theta': 'static', 'mean_theta': 'static'},
+             'params': (), 'nonneg': ('std_swe', 'mean_swe', 'std_theta')},
+}
+MODELS = ('temporal', *SNOW_MODELS)
+
+
+def _spec(model):
+    """The ``SNOW_MODELS`` entry of ``model``, with a readable error for an unknown name."""
+    if model not in SNOW_MODELS:
+        raise ValueError(f'unknown snow model {model!r}; choose from {tuple(SNOW_MODELS)}')
+    return SNOW_MODELS[model]
+
+
+def decorrelation_temporal_model_snow(t, covariates, gamma_0, gamma_inf, tau, model='julia', **snow_params):
+    """
+    The decay model times the snow factor of ``model``.
+
+    covariates : {name: value} with exactly the inputs the model needs (``SNOW_MODELS[model]['covariates']``),
+        e.g. {'swe': .., 'theta': ..} for 'julia'
+    snow_params : the model's parameters (``k``, ``s0``, ``p`` for 'julia'; none for 'zach')
+    """
+    spec = _spec(model)
+    missing = set(spec['covariates']) - set(covariates)
+    if missing:
+        raise ValueError(f"model {model!r} needs covariates {sorted(spec['covariates'])}; missing {sorted(missing)}")
+    snow = spec['func'](**{n: covariates[n] for n in spec['covariates']}, **snow_params)
+    return decorrelation_temporal_model(t, gamma_0, gamma_inf, tau) * snow
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # Goodness of fit. ``y`` is the observation and ``y_hat`` the model; all return a float, NaN if undefined.
@@ -173,46 +222,60 @@ def fit_coh_decay_model(cohs, days, tau_guess=6, tau_bounds=(0, 100), xtol=1e-6,
     return _result(values, errors, cohs, y_hat)
 
 
-def fit_coh_decay_model_snow(cohs, days, swe, inc, tau_guess=6, tau_bounds=(0, 100), xtol=1e-6, ftol=1e-6,
-                             gamma_0=1.0, gamma_inf=None, k=SNOW_DEFAULTS['k'], s0=SNOW_DEFAULTS['s0'],
-                             p=SNOW_DEFAULTS['p'], k_bounds=SNOW_BOUNDS['k'], s0_bounds=SNOW_BOUNDS['s0'],
-                             p_bounds=SNOW_BOUNDS['p']):
+def _snow_args(model, snow_params, snow_bounds):
+    """The snow parameters and bounds of ``model`` only, filled in from SNOW_DEFAULTS / SNOW_BOUNDS where not given."""
+    names = _spec(model)['params']
+    given, given_bounds = dict(snow_params or {}), dict(snow_bounds or {})
+    unknown = (set(given) | set(given_bounds)) - set(names)
+    if unknown:
+        raise ValueError(f"{sorted(unknown)} are not parameters of model {model!r} (its parameters: {names})")
+    return ({n: given.get(n, SNOW_DEFAULTS[n]) for n in names}, {n: given_bounds.get(n, SNOW_BOUNDS[n]) for n in names})
+
+
+def fit_coh_decay_model_snow(cohs, days, covariates, model='julia', tau_guess=6, tau_bounds=(0, 100), xtol=1e-6,
+                             ftol=1e-6, gamma_0=1.0, gamma_inf=None, snow_params=None, snow_bounds=None):
     """
-    Fit the snow decay model to one pixel's coherence time series; arguments as ``fit_coh_decay_model`` plus
+    Fit a snow decay model to one pixel's coherence time series; arguments as ``fit_coh_decay_model`` plus
 
-    swe : 1D array, snow water equivalent of each pair (same length as ``cohs``)
-    inc : local incidence angle of this pixel in degrees (a number, or 1D like ``swe``)
-    k, s0, p : snow parameters of ``gamma_snow``; held fixed at the given number (defaults 100, 5, 5), or fit if None
-    k_bounds, s0_bounds, p_bounds : (lower, upper) bounds, used only when that parameter is fit
+    covariates : {name: value} the model's inputs for this pixel, 1D like ``cohs`` for the per-pair ones and a number
+        for the static ones (see ``SNOW_MODELS``); angles in degrees, SWE in mm
+    model : 'julia' or 'zach'
+    snow_params : {name: value} for the model's parameters; a number holds it fixed, None fits it. Parameters left out
+        are fixed at their ``SNOW_DEFAULTS`` value. 'zach' has none.
+    snow_bounds : {name: (lower, upper)} for the parameters that are fit (default ``SNOW_BOUNDS``)
 
-    The result also has ``k``, ``s0``, ``p`` and their ``_err`` (NaN for a fixed parameter).
+    The result also has the model's parameters and their ``_err`` (NaN for a fixed parameter).
     """
-    fixed, guesses, bounds = _free_and_fixed(gamma_0, gamma_inf, tau_guess, tau_bounds,
-                                             {'k': k, 's0': s0, 'p': p},
-                                             {'k': k_bounds, 's0': s0_bounds, 'p': p_bounds})
+    params, bounds_ = _snow_args(model, snow_params, snow_bounds)
+    fixed, guesses, bounds = _free_and_fixed(gamma_0, gamma_inf, tau_guess, tau_bounds, params, bounds_)
 
-    def model(t, **params):
-        return decorrelation_temporal_model_snow(t, swe, inc, **params)
+    def f_model(t, **p):
+        return decorrelation_temporal_model_snow(t, covariates, model=model, **p)
 
-    values, errors, y_hat = _fit(model, days, cohs, fixed, guesses, bounds, xtol, ftol)
+    values, errors, y_hat = _fit(f_model, days, cohs, fixed, guesses, bounds, xtol, ftol)
     return _result(values, errors, cohs, y_hat)
 
 
-# Optional per-pixel maps, requested by name (the parameter 1-sigma errors). The snow ones need the snow model.
-SNOW_METRICS = ('k_err', 's0_err', 'p_err')
+# Optional per-pixel maps, requested by name (the parameter 1-sigma errors). The snow ones need a snow model that has
+# that parameter.
+SNOW_MAPS = tuple(SNOW_DEFAULTS)
+SNOW_METRICS = tuple(f'{n}_err' for n in SNOW_MAPS)
 METRICS = ('tau_err', 'gamma_inf_err', 'gamma_0_err', *SNOW_METRICS)
 
-# Maps that are always returned (the snow parameters ``k``, ``s0``, ``p`` are added with the snow model).
+# Maps that are always returned (the parameters of the snow model, if it has any, are added).
 BASE_MAPS = ('tau', 'gamma_inf', 'gamma_0', 'nse', 'kge', 'pearson_r')
-SNOW_MAPS = ('k', 's0', 'p')
+
+
+def model_maps(model):
+    """The parameter maps returned in addition to ``BASE_MAPS`` for ``model`` ('temporal' has none)."""
+    return () if model == 'temporal' else _spec(model)['params']
 
 
 def get_taus_spatial(coh_arr, days, tau_guess=6, tau_bounds=(0, 100), xtol=1e-6, ftol=1e-6, gamma_0=1.0,
-                     gamma_inf=None, min_pairs=10, metrics=(), swe_arr=None, inc=None,
-                     k=SNOW_DEFAULTS['k'], s0=SNOW_DEFAULTS['s0'], p=SNOW_DEFAULTS['p'],
-                     k_bounds=SNOW_BOUNDS['k'], s0_bounds=SNOW_BOUNDS['s0'], p_bounds=SNOW_BOUNDS['p']):
+                     gamma_inf=None, min_pairs=10, metrics=(), model='temporal', covariates=None,
+                     snow_params=None, snow_bounds=None):
     """
-    Fit the decay model at every pixel of a block.
+    Fit a decay model at every pixel of a block.
 
     coh_arr : 3D array (n_pairs, ny, nx)
     days : 1D array (n_pairs,) of time differences
@@ -220,42 +283,51 @@ def get_taus_spatial(coh_arr, days, tau_guess=6, tau_bounds=(0, 100), xtol=1e-6,
     min_pairs : a pixel with fewer valid pairs than this is not fit (it is raised to the number of fitted
         parameters + 1, the least that determines them)
     metrics : extra maps to return, any of ``METRICS``; none by default
-    swe_arr, inc : give both to fit the snow model instead: ``swe_arr`` is (n_pairs, ny, nx) and ``inc`` is the
-        (ny, nx) local incidence angle in degrees. A pair is used only where coherence, swe and inc are all finite.
-    k, s0, p : snow model only; fixed if a number (defaults 100, 5, 5), fit per pixel if None
-    k_bounds, s0_bounds, p_bounds : bounds of the snow parameters that are fit
+    model : 'temporal' (decay only), or a snow model of ``SNOW_MODELS`` ('julia', 'zach')
+    covariates : snow models only, {name: array} with exactly the model's inputs: the per-pair ones are
+        (n_pairs, ny, nx) and the static ones (ny, nx); SWE in mm, angles in degrees. A pair is used only where
+        coherence and all covariates are finite and the model's SWE inputs are not negative (melt).
+    snow_params, snow_bounds : {name: number or None (fit)} and {name: (lo, hi)}, see ``fit_coh_decay_model_snow``
 
-    Returns a dict of (ny, nx) arrays: ``tau``, ``gamma_inf``, ``gamma_0``, ``nse``, ``kge``, ``pearson_r``, ``k``,
-    ``s0``, ``p`` (the last three snow model only) and any requested metrics (float32, NaN where not fit; fixed parameters are filled in where a
-    pixel was fit), ``n_pairs`` (int16, valid pairs per pixel) and ``success`` (bool).
+    Returns a dict of (ny, nx) arrays: ``tau``, ``gamma_inf``, ``gamma_0``, ``nse``, ``kge``, ``pearson_r``, the
+    snow model's parameters ('julia': ``k``, ``s0``, ``p``) and any requested metrics (float32, NaN where not fit;
+    fixed parameters are filled in where a pixel was fit), ``n_pairs`` (int16, valid pairs per pixel) and
+    ``success`` (bool).
     """
-    snow = swe_arr is not None
-    if snow != (inc is not None):
-        raise ValueError('swe_arr and inc must be given together (snow model) or both left out')
+    snow = model != 'temporal'
+    spec = _spec(model) if snow else None
+    covariates = dict(covariates or {})
+    expected = set(spec['covariates']) if snow else set()
+    if set(covariates) != expected:
+        raise ValueError(f'model {model!r} needs covariates {sorted(expected)}, got {sorted(covariates)}')
     unknown = set(metrics) - set(METRICS)
     if unknown:
         raise ValueError(f'unknown metrics {sorted(unknown)}; choose from {METRICS}')
-    if set(metrics) & set(SNOW_METRICS) and not snow:
-        raise ValueError(f'{SNOW_METRICS} need the snow model (swe_arr and inc)')
+    bad = {m for m in metrics if m in SNOW_METRICS and m[:-len('_err')] not in model_maps(model)}
+    if bad:
+        raise ValueError(f'metrics {sorted(bad)} are not parameters of model {model!r} (parameters: {model_maps(model)})')
     days = np.asarray(days, dtype='float64')
     n, ny, nx = coh_arr.shape
     if days.shape != (n,):
         raise ValueError(f'days has shape {days.shape} but coh_arr has {n} pairs')
 
     valid = np.isfinite(coh_arr)
-    if snow:
-        if swe_arr.shape != coh_arr.shape:
-            raise ValueError(f'swe_arr has shape {swe_arr.shape} but coh_arr has {coh_arr.shape}')
-        inc = np.asarray(inc, dtype='float64')
-        if inc.shape != (ny, nx):
-            raise ValueError(f'inc has shape {inc.shape} but the block is {(ny, nx)}')
-        valid = valid & np.isfinite(swe_arr) & np.isfinite(inc)[None]
+    for name, kind in (spec['covariates'].items() if snow else ()):
+        arr = covariates[name] = np.asarray(covariates[name], dtype='float64')
+        want = (n, ny, nx) if kind == 'pair' else (ny, nx)
+        if arr.shape != want:
+            raise ValueError(f'covariate {name!r} has shape {arr.shape} but needs {want} ({kind})')
+        ok_arr = np.isfinite(arr)
+        if name in spec['nonneg']:
+            ok_arr &= arr >= 0  # a negative SWE (melt) leaves the pair out
+        valid &= ok_arr if kind == 'pair' else ok_arr[None]
 
-    n_free = 1 + (gamma_0 is None) + (gamma_inf is None) + snow * ((k is None) + (s0 is None) + (p is None))
+    params, bounds_ = _snow_args(model, snow_params, snow_bounds) if snow else ({}, {})
+    n_free = 1 + (gamma_0 is None) + (gamma_inf is None) + sum(v is None for v in params.values())
     min_pairs = max(min_pairs, n_free + 1)
 
-    maps = (*BASE_MAPS, *(SNOW_MAPS if snow else ()))
-    out = {k: np.full((ny, nx), np.nan, dtype='float32') for k in (*maps, *metrics)}
+    maps = (*BASE_MAPS, *model_maps(model))
+    out = {name: np.full((ny, nx), np.nan, dtype='float32') for name in (*maps, *metrics)}
     out['n_pairs'] = valid.sum(axis=0).astype('int16')
     out['success'] = np.zeros((ny, nx), dtype=bool)
 
@@ -266,16 +338,18 @@ def get_taus_spatial(coh_arr, days, tau_guess=6, tau_bounds=(0, 100), xtol=1e-6,
                 continue
             try:
                 if snow:
+                    cov_pixel = {name: covariates[name][ok, iy, ix] if kind == 'pair' else covariates[name][iy, ix]
+                                 for name, kind in spec['covariates'].items()}
                     res = fit_coh_decay_model_snow(
-                        coh_arr[ok, iy, ix], days[ok], swe_arr[ok, iy, ix], inc[iy, ix], tau_guess=tau_guess,
-                        tau_bounds=tau_bounds, xtol=xtol, ftol=ftol, gamma_0=gamma_0, gamma_inf=gamma_inf,
-                        k=k, s0=s0, p=p, k_bounds=k_bounds, s0_bounds=s0_bounds, p_bounds=p_bounds)
+                        coh_arr[ok, iy, ix], days[ok], cov_pixel, model, tau_guess=tau_guess, tau_bounds=tau_bounds,
+                        xtol=xtol, ftol=ftol, gamma_0=gamma_0, gamma_inf=gamma_inf, snow_params=params,
+                        snow_bounds=bounds_)
                 else:
                     res = fit_coh_decay_model(coh_arr[ok, iy, ix], days[ok], tau_guess, tau_bounds, xtol, ftol,
                                               gamma_0, gamma_inf)
             except (RuntimeError, ValueError):  # no convergence, or bad input for this pixel: leave it as not fit
                 continue
-            for name in (*maps, *metrics):  # (not ``k``: that is the snow parameter argument)
+            for name in (*maps, *metrics):
                 out[name][iy, ix] = res[name]
             out['success'][iy, ix] = True
     return out

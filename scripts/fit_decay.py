@@ -13,17 +13,22 @@ same x/y grid or the script stops. ``--var`` must be the name of the variable in
 The date window and ``--max-days`` are applied to every track: a pair is kept if its reference start is on or after
 ``--start-date``, its secondary start is on or before ``--end-date`` and (if given) it spans at most ``--max-days``.
 
-Snow model: with ``--swe-zarr`` (one store per track, same order as ``--zarr``), ``--swe-var`` and ``--inc-tif`` the
-snow decay model is fit instead (``taus.decorrelation_temporal_model_snow``). The swe stores need a (pair, y, x)
-variable with ``start`` / ``end`` coords on the same x/y grid; its pairs are matched to the coherence pairs by their
-dates. ``--inc-tif`` is the local incidence angle in DEGREES on the same grid (e.g. from ``scripts/lia.py``).
+Models (``--model``, default temporal): ``temporal`` is the decay model alone; ``julia`` and ``zach`` multiply it by
+a snow factor (``taus.SNOW_MODELS``). Each snow model reads its inputs from files, one flag group per input:
+    per-pair inputs (swe, std_swe, mean_swe): ``--<name>-zarr`` (one store per track, same order as ``--zarr``) and
+        ``--<name>-var``. The stores need a (pair, y, x) variable with ``start`` / ``end`` coords on the same x/y grid;
+        its pairs are matched to the coherence pairs by their dates. SWE is in mm (the change in SWE over the pair).
+    static inputs (theta, std_theta, mean_theta): ``--<name>-tif``, a single-band GeoTIFF in DEGREES on the same grid
+        (e.g. from ``scripts/lia.py``). ``--inc-tif`` is the same flag as ``--theta-tif``.
+    julia needs swe and theta; zach needs std_swe, mean_swe, std_theta and mean_theta. Pairs with a negative SWE
+    input are left out of the fit.
 
 gamma_0 is fixed at 1 unless you pass ``--gamma-0 <value>`` (another fixed value) or ``--fit-gamma-0`` (fit it).
-The snow parameters k, s0 and p are fixed at 100, 5 and 5 unless you pass ``--k <value>`` (etc.) or ``--fit-k`` (etc.);
+The julia parameters k, s0 and p are fixed at 100, 5 and 5 unless you pass ``--k <value>`` (etc.) or ``--fit-k`` (etc.);
 ``--k-bounds LO HI`` (etc.) sets the bounds of a fitted one.
 
 Output: one Zarr with (y, x) maps ``tau`` (days), ``gamma_inf``, ``gamma_0``, ``nse``, ``kge`` and ``pearson_r`` (the
-goodness of fit), ``n_pairs`` and ``success``, plus ``k``, ``s0`` and ``p`` for the snow model. ``--metrics`` (any of
+goodness of fit), ``n_pairs`` and ``success``, plus ``k``, ``s0`` and ``p`` for julia. ``--metrics`` (any of
 tau_err gamma_inf_err gamma_0_err k_err s0_err p_err) adds the 1-sigma parameter errors. Its chunks are the tiles, so array tasks never
 write the same chunk.
 
@@ -36,7 +41,7 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import xarray as xr
@@ -44,8 +49,8 @@ import rioxarray
 
 # Allow `python scripts/fit_decay.py` from the repo root.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.taus import (BASE_MAPS, METRICS, SNOW_BOUNDS, SNOW_DEFAULTS, SNOW_MAPS, SNOW_METRICS,  # noqa: E402
-                          get_taus_spatial)
+from scripts.taus import (BASE_MAPS, METRICS, MODELS, SNOW_BOUNDS, SNOW_DEFAULTS, SNOW_MAPS, SNOW_METRICS,  # noqa: E402
+                          SNOW_MODELS, get_taus_spatial, model_maps)
 
 logger = logging.getLogger(__name__)
 
@@ -53,15 +58,23 @@ logger = logging.getLogger(__name__)
 OUT_VARS = {**{k: 'float32' for k in BASE_MAPS}, 'n_pairs': 'int16', 'success': 'bool'}
 
 
+# Every snow-model input and whether it is per pair (a Zarr store per track) or static (a GeoTIFF).
+ALL_COVARIATES = {name: kind for spec in SNOW_MODELS.values() for name, kind in spec['covariates'].items()}
+
+
 def is_snow(a) -> bool:
-    """True if the snow model was asked for (--swe-zarr)."""
-    return bool(a.swe_zarr)
+    """True if a snow model was asked for (--model julia / zach)."""
+    return a.model != 'temporal'
+
+
+def model_covariates(a) -> dict:
+    """{name: 'pair' | 'static'} of the inputs the chosen model reads (empty for the temporal model)."""
+    return dict(SNOW_MODELS[a.model]['covariates']) if is_snow(a) else {}
 
 
 def out_vars(a) -> dict:
-    """``OUT_VARS`` plus ``k``, ``s0``, ``p`` (snow model) and the optional error maps asked for with --metrics."""
-    return {**OUT_VARS, **({m: 'float32' for m in SNOW_MAPS} if is_snow(a) else {}),
-            **{m: 'float32' for m in a.metrics}}
+    """``OUT_VARS`` plus the snow model's parameter maps and the optional error maps asked for with --metrics."""
+    return {**OUT_VARS, **{m: 'float32' for m in model_maps(a.model)}, **{m: 'float32' for m in a.metrics}}
 
 
 def gamma_0_value(a):
@@ -72,6 +85,15 @@ def gamma_0_value(a):
 def snow_value(a, name):
     """The k / s0 / p passed to the fit: None (fit it) with --fit-<name>, else the fixed value."""
     return None if getattr(a, f'fit_{name}') else getattr(a, name)
+
+
+def snow_params(a) -> dict:
+    """{name: fixed value or None} of the parameters of the chosen model (empty if it has none)."""
+    return {n: snow_value(a, n) for n in model_maps(a.model)}
+
+
+def snow_bounds(a) -> dict:
+    return {n: tuple(getattr(a, f'{n}_bounds')) for n in model_maps(a.model)}
 
 
 def select_pairs(ds: xr.Dataset, start_date, end_date, max_days) -> np.ndarray:
@@ -105,16 +127,21 @@ def match_pairs(swe_ds: xr.Dataset, swe_var: str, start, end, store) -> xr.DataA
 
 
 def open_tracks(stores: List[Path], var: str, start_date, end_date, max_days,
-                swe_stores: Optional[List[Path]] = None, swe_var: Optional[str] = None):
+                pair_covariates: Optional[Dict[str, Tuple[List[Path], str]]] = None):
     """
-    Open the stores lazily and select pairs. Returns ``(das, days, grid, swe_das)``: one lazy (pair, y, x) DataArray
+    Open the stores lazily and select pairs. Returns ``(das, days, grid, cov_das)``: one lazy (pair, y, x) DataArray
     per track (pairs already selected), the temporal baseline in days of all selected pairs (tracks in order), the
-    first store's dataset (for x, y, crs), and, if ``swe_stores`` is given, the swe DataArrays of the same pairs in
-    the same order (otherwise None).
+    first store's dataset (for x, y, crs), and ``cov_das`` = {name: [one DataArray per track]} with the pairs of each
+    per-pair input matched to the same pairs in the same order (empty if none).
+
+    pair_covariates : {name: (stores, variable)} with one store per track, in the order of ``stores``
     """
-    if swe_stores is not None and len(swe_stores) != len(stores):
-        raise ValueError(f'{len(swe_stores)} --swe-zarr stores for {len(stores)} --zarr stores: need one per track')
-    das, days, first, swe_das = [], [], None, ([] if swe_stores is not None else None)
+    pair_covariates = pair_covariates or {}
+    for name, (cov_stores, _) in pair_covariates.items():
+        if len(cov_stores) != len(stores):
+            raise ValueError(f'{len(cov_stores)} --{name}-zarr stores for {len(stores)} --zarr stores: need one per track')
+    das, days, first = [], [], None
+    cov_das = {name: [] for name in pair_covariates}
     for k, store in enumerate(stores):
         ds = xr.open_zarr(store)
         if var not in ds:
@@ -129,25 +156,37 @@ def open_tracks(stores: List[Path], var: str, start_date, end_date, max_days,
         idx = select_pairs(ds, start_date, end_date, max_days)
         logger.info(f'{store}: {len(idx)} of {ds.sizes["pair"]} pairs selected')
         das.append(ds[var].isel(pair=idx))
-        if swe_stores is not None:
-            swe_ds = xr.open_zarr(swe_stores[k])
-            if not same_grid(swe_ds, first):
-                raise ValueError(f'{swe_stores[k]} is not on the same x/y grid as {stores[0]}')
-            swe_das.append(match_pairs(swe_ds, swe_var, ds['start'].values[idx], ds['end'].values[idx], swe_stores[k]))
+        for name, (cov_stores, cov_var) in pair_covariates.items():
+            cov_ds = xr.open_zarr(cov_stores[k])
+            if not same_grid(cov_ds, first):
+                raise ValueError(f'{cov_stores[k]} is not on the same x/y grid as {stores[0]}')
+            cov_das[name].append(match_pairs(cov_ds, cov_var, ds['start'].values[idx], ds['end'].values[idx],
+                                             cov_stores[k]))
         days.append(((ds['end'].values - ds['start'].values) / np.timedelta64(1, 'D'))[idx])
     days = np.concatenate(days)
     if days.size == 0:
         raise ValueError('no pairs left after the date / max-days selection')
-    return das, days, first, swe_das
+    return das, days, first, cov_das
 
 
-def load_inc(path: Path, grid: xr.Dataset) -> np.ndarray:
-    """Local incidence angle (degrees) from a GeoTIFF as a (y, x) array; it must be on the grid of the stores."""
+def load_raster(path: Path, grid: xr.Dataset) -> np.ndarray:
+    """A single-band GeoTIFF (e.g. the local incidence angle in degrees) as a (y, x) array on the grid of the stores."""
     import rioxarray  # noqa: F401
-    inc = xr.open_dataarray(path, engine='rasterio').squeeze(drop=True)
-    if inc.dims != ('y', 'x') or not same_grid(inc.to_dataset(name='inc'), grid):
+    da = xr.open_dataarray(path, engine='rasterio').squeeze(drop=True)
+    if da.dims != ('y', 'x') or not same_grid(da.to_dataset(name='raster'), grid):
         raise ValueError(f'{path} is not a single-band raster on the same x/y grid as the stores')
-    return inc.values.astype('float64')
+    return da.values.astype('float64')
+
+
+def cov_sources(a) -> Tuple[Dict[str, Tuple[List[Path], str]], Dict[str, Path]]:
+    """The chosen model's inputs from the command line: ({per-pair name: (stores, var)}, {static name: tif path})."""
+    pair, static = {}, {}
+    for name, kind in model_covariates(a).items():
+        if kind == 'pair':
+            pair[name] = (getattr(a, f'{name}_zarr'), getattr(a, f'{name}_var'))
+        else:
+            static[name] = getattr(a, f'{name}_tif')
+    return pair, static
 
 
 def n_tiles(ny: int, nx: int, tile: int) -> int:
@@ -173,22 +212,23 @@ def init_output(a, days, grid) -> int:
         crs=grid.attrs.get('crs', ''), var=a.var, n_pairs_fit=int(days.size), tile_size=a.tile_size,
         stores=[str(s) for s in a.zarr], start_date=str(a.start_date), end_date=str(a.end_date),
         max_days=str(a.max_days), gamma_inf='fit' if a.gamma_inf is None else a.gamma_inf,
-        gamma_0='fit' if a.fit_gamma_0 else a.gamma_0, model='snow' if is_snow(a) else 'decay',
+        gamma_0='fit' if a.fit_gamma_0 else a.gamma_0, model=a.model,
         tau_guess=a.tau_guess, tau_bounds=list(a.tau_bounds), min_pairs=a.min_pairs,
         metrics=list(a.metrics),
     )
-    if is_snow(a):
-        out.attrs.update(swe_var=a.swe_var, swe_stores=[str(s) for s in a.swe_zarr], inc_tif=str(a.inc_tif),
-                         **{n: 'fit' if snow_value(a, n) is None else snow_value(a, n) for n in SNOW_MAPS},
-                         **{f'{n}_bounds': list(getattr(a, f'{n}_bounds')) for n in SNOW_MAPS})
+    pair_covs, static_covs = cov_sources(a)
+    out.attrs.update({f'{n}_source': f'{[str(p) for p in stores]}:{var_}' for n, (stores, var_) in pair_covs.items()},
+                     **{f'{n}_source': str(path) for n, path in static_covs.items()},
+                     **{n: 'fit' if v is None else v for n, v in snow_params(a).items()},
+                     **{f'{n}_bounds': list(b) for n, b in snow_bounds(a).items()})
     out.to_zarr(a.output, mode='w', compute=False, consolidated=True)
     return n_tiles(ny, nx, a.tile_size)
 
 
 def fit_tile(a) -> None:
     """Fit tile ``a.tile_index`` and write it into its region of the output Zarr."""
-    das, days, grid, swe_das = open_tracks(a.zarr, a.var, a.start_date, a.end_date, a.max_days,
-                                           a.swe_zarr, a.swe_var)
+    pair_covs, static_covs = cov_sources(a)
+    das, days, grid, cov_das = open_tracks(a.zarr, a.var, a.start_date, a.end_date, a.max_days, pair_covs)
     ny, nx = grid.sizes['y'], grid.sizes['x']
     total = n_tiles(ny, nx, a.tile_size)
     if not 0 <= a.tile_index < total:
@@ -197,23 +237,21 @@ def fit_tile(a) -> None:
     if attrs.get('n_pairs_fit') != days.size:  # a different pair set than at --init would mix two selections
         sys.exit(f'{days.size} pairs selected now but {attrs.get("n_pairs_fit")} at --init; '
                  'use the same arguments as --init')
-    if attrs.get('model') != ('snow' if is_snow(a) else 'decay'):  # likewise a different model
-        sys.exit(f'this run is the {"snow" if is_snow(a) else "decay"} model but the output was made with '
+    if attrs.get('model') != a.model:  # likewise a different model
+        sys.exit(f'this run is the {a.model!r} model but the output was made with '
                  f'{attrs.get("model")!r} at --init; use the same arguments as --init')
 
     ys, xs = tile_slices(a.tile_index, ny, nx, a.tile_size)
     block = np.concatenate([da.isel(y=ys, x=xs).values for da in das], axis=0)
     logger.info(f'tile {a.tile_index}/{total - 1}: y {ys.start}:{ys.stop}, x {xs.start}:{xs.stop}, '
                 f'{block.shape[0]} pairs')
-    swe_block = inc_block = None
-    if is_snow(a):
-        swe_block = np.concatenate([da.isel(y=ys, x=xs).values for da in swe_das], axis=0)
-        inc_block = load_inc(a.inc_tif, grid)[ys, xs]
+    covariates = {name: np.concatenate([da.isel(y=ys, x=xs).values for da in cov_das[name]], axis=0)
+                  for name in pair_covs}
+    covariates.update({name: load_raster(path, grid)[ys, xs] for name, path in static_covs.items()})
     res = get_taus_spatial(block, days, tau_guess=a.tau_guess, tau_bounds=tuple(a.tau_bounds),
                            gamma_0=gamma_0_value(a), gamma_inf=a.gamma_inf, min_pairs=a.min_pairs,
-                           metrics=a.metrics, swe_arr=swe_block, inc=inc_block,
-                           **{n: snow_value(a, n) for n in SNOW_MAPS},
-                           **{f'{n}_bounds': tuple(getattr(a, f'{n}_bounds')) for n in SNOW_MAPS})
+                           metrics=a.metrics, model=a.model, covariates=covariates or None,
+                           snow_params=snow_params(a), snow_bounds=snow_bounds(a))
     # Only data variables, no coords: a region write must not carry the full y/x index.
     xr.Dataset({k: (('y', 'x'), res[k]) for k in out_vars(a)}).to_zarr(
         a.output, region={'y': ys, 'x': xs}, consolidated=True)
@@ -232,6 +270,29 @@ def finalize(output: Path) -> None:
         da = ds[k].astype('uint8') if k == 'success' else ds[k]  # GeoTIFF has no bool type
         da.rio.to_raster(out_dir / f'{k}.tif')
     logger.info(f'wrote {len(ds.data_vars)} GeoTIFFs to {out_dir}')
+
+
+def check_inputs(a, ap) -> None:
+    """Stop with a clear message if the model's inputs are missing, or inputs it does not use were given."""
+    needs = model_covariates(a)
+    for name, kind in ALL_COVARIATES.items():
+        given = (getattr(a, f'{name}_zarr') or getattr(a, f'{name}_var')) if kind == 'pair' else getattr(a, f'{name}_tif')
+        if name not in needs and given:
+            ap.error(f'--{name.replace("_", "-")}-* was given but --model {a.model} does not use {name}')
+    for name, kind in needs.items():
+        flag = f'--{name.replace("_", "-")}'
+        if kind == 'pair' and not (getattr(a, f'{name}_zarr') and getattr(a, f'{name}_var')):
+            ap.error(f'--model {a.model} needs {flag}-zarr and {flag}-var')
+        if kind == 'static' and not getattr(a, f'{name}_tif'):
+            ap.error(f'--model {a.model} needs {flag}-tif')
+        if kind == 'pair' and len(getattr(a, f'{name}_zarr')) != len(a.zarr):
+            ap.error(f'{len(getattr(a, f"{name}_zarr"))} {flag}-zarr stores for {len(a.zarr)} --zarr stores: need one per track')
+    for n in SNOW_MAPS:
+        if n not in model_maps(a.model) and getattr(a, f'fit_{n}'):
+            ap.error(f'--fit-{n}: model {a.model!r} has no parameter {n}')
+    bad = [m for m in a.metrics if m in SNOW_METRICS and m[:-4] not in model_maps(a.model)]
+    if bad:
+        ap.error(f'--metrics {" ".join(bad)}: not parameters of model {a.model!r}')
 
 
 def main(argv=None):
@@ -253,19 +314,27 @@ def main(argv=None):
     ap.add_argument('--gamma-0', type=float, default=1.0,
                     help='fix gamma_0 (coherence at zero time difference) at this value (default: %(default)s)')
     ap.add_argument('--fit-gamma-0', action='store_true', help='fit gamma_0 per pixel instead of fixing it')
-    ap.add_argument('--swe-zarr', nargs='+', type=Path, default=None,
-                    help='snow model: swe store(s), one per --zarr track in the same order (needs --swe-var, --inc-tif)')
-    ap.add_argument('--swe-var', help='snow model: swe variable name in the --swe-zarr stores')
-    ap.add_argument('--inc-tif', type=Path, help='snow model: local incidence angle GeoTIFF in degrees, on the same grid')
+    ap.add_argument('--model', choices=MODELS, default='temporal',
+                    help='temporal = decay only; julia / zach = decay times a snow factor (default: %(default)s)')
+    for name, kind in ALL_COVARIATES.items():  # snow-model inputs: one flag group per input (see the module docstring)
+        if kind == 'pair':
+            ap.add_argument(f'--{name.replace("_", "-")}-zarr', dest=f'{name}_zarr', nargs='+', type=Path, default=None,
+                            help=f'snow model input {name}: store(s), one per --zarr track in the same order (needs the -var flag)')
+            ap.add_argument(f'--{name.replace("_", "-")}-var', dest=f'{name}_var', default=None,
+                            help=f'snow model input {name}: variable name in its stores')
+        else:  # --inc-tif kept as another name of --theta-tif
+            flags = [f'--{name.replace("_", "-")}-tif'] + (['--inc-tif'] if name == 'theta' else [])
+            ap.add_argument(*flags, dest=f'{name}_tif', type=Path, default=None,
+                            help=f'snow model input {name}: single-band GeoTIFF in degrees, on the same grid')
     for n in SNOW_MAPS:  # snow model: --k / --s0 / --p (fixed value), --fit-k / ... (fit), --k-bounds / ... (fit bounds)
         ap.add_argument(f'--{n}', type=float, default=SNOW_DEFAULTS[n],
-                        help=f'snow model: fix {n} at this value (default: %(default)s)')
-        ap.add_argument(f'--fit-{n}', action='store_true', help=f'snow model: fit {n} per pixel instead of fixing it')
+                        help=f'julia model: fix {n} at this value (default: %(default)s)')
+        ap.add_argument(f'--fit-{n}', action='store_true', help=f'julia model: fit {n} per pixel instead of fixing it')
         ap.add_argument(f'--{n}-bounds', nargs=2, type=float, default=list(SNOW_BOUNDS[n]), metavar=('LO', 'HI'),
-                        help=f'snow model: bounds on {n} when fit (default: %(default)s)')
+                        help=f'julia model: bounds on {n} when fit (default: %(default)s)')
     ap.add_argument('--metrics', nargs='*', choices=METRICS, default=[],
                     help='extra output maps: the 1-sigma errors of the fitted parameters (default: none; the goodness '
-                         'of fit is always written). k_err, s0_err and p_err need the snow model. '
+                         'of fit is always written). k_err, s0_err and p_err need a model with that parameter (julia). '
                          'Give the same value at --init and for every tile.')
     ap.add_argument('--tau-guess', type=float, default=6, help='starting tau, days (default: %(default)s)')
     ap.add_argument('--tau-bounds', nargs=2, type=float, default=[0, 30], metavar=('LO', 'HI'),
@@ -280,16 +349,11 @@ def main(argv=None):
         return
     if not a.zarr or not a.var:
         ap.error('--zarr and --var are required except with --finalize')
-    if bool(a.swe_zarr) != bool(a.swe_var) or bool(a.swe_zarr) != bool(a.inc_tif):
-        ap.error('--swe-zarr, --swe-var and --inc-tif go together (snow model); give all three or none')
-    if a.swe_zarr and len(a.swe_zarr) != len(a.zarr):
-        ap.error(f'{len(a.swe_zarr)} --swe-zarr stores for {len(a.zarr)} --zarr stores: need one per track')
-    if set(a.metrics) & set(SNOW_METRICS) and not a.swe_zarr:
-        ap.error(f"--metrics {' '.join(SNOW_METRICS)} need the snow model (--swe-zarr)")
+    check_inputs(a, ap)
     if a.tile_index is not None:
         fit_tile(a)
         return
-    das, days, grid, _ = open_tracks(a.zarr, a.var, a.start_date, a.end_date, a.max_days, a.swe_zarr, a.swe_var)
+    das, days, grid, _ = open_tracks(a.zarr, a.var, a.start_date, a.end_date, a.max_days, cov_sources(a)[0])
     if a.n_tiles:
         print(n_tiles(grid.sizes['y'], grid.sizes['x'], a.tile_size))
         return
