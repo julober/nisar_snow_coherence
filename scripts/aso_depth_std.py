@@ -1,21 +1,31 @@
 """
-Static map of the sub-pixel standard deviation of ASO snow depth, on the coherence grid.
+Static maps of the sub-pixel spread of ASO snow depth, on the coherence grid.
 
 For every ASO flight with a 3 m snow-depth GeoTIFF, the 3 m depths inside each coherence pixel (e.g. 80 m) are
-reduced to one standard deviation. The per-flight maps are then averaged over the flights, giving one static
-map for the landscape that can stand in for the within-pixel spread of the snow (``std_swe`` in the model
-comparison). It is a spread of snow *depth* (m), not of SWE.
+reduced to a standard deviation, a variance and a relative variance. The per-flight maps are then averaged over
+the flights, giving static maps for the landscape that can stand in for the within-pixel spread of the snow
+(``std_swe`` in the model comparison). These are spreads of snow *depth*, not of SWE.
+
+Variables (per flight have dim ``flight``; the ``_mean`` versions are averaged over the flights, dims (y, x))
+    mean_depth       m    mean 3 m depth inside the pixel (per flight only, for checking)
+    std_depth        m    standard deviation
+    var_depth        m^2  variance
+    rel_var_depth    -    variance / mean^2 = (std / mean)^2, the squared coefficient of variation. Scaling
+                          all depths by a constant leaves it unchanged, so it does not depend on how deep the
+                          snow is. Set to NaN where the mean depth is below ``--min-mean-depth`` (it blows up as
+                          the mean goes to 0).
+    n_flights        -    number of flights behind the static maps
 
 Outputs (same conventions as the other project cubes)
-    <out-zarr>               ``std_depth`` (flight, y, x), ``std_depth_mean`` (y, x), ``n_flights`` (y, x)
-    <out-tif-dir>/std_depth.tif        multiband, one band per flight (band description = ISO date)
-    <out-tif-dir>/std_depth_mean.tif   the static map, averaged over the flights
+    <out-zarr>               all variables above (per flight and ``_mean``)
+    <out-tif-dir>/<var>.tif  multiband per-flight variables (band description = ISO date); the ``_mean`` maps
+                             and ``n_flights`` are single band
 
-How the std is computed
+How the spread is computed
     The 3 m depth ``d`` and ``d**2`` are both averaged onto the coherence grid (GDAL "average" resampling,
-    which ignores no-data), and std = sqrt(E[d^2] - E[d]^2). This is the population std (ddof = 0), the same
-    trick the model-comparison notebook uses for the incidence angle. The fraction of 3 m pixels with valid depth
-    is averaged the same way, and coherence pixels below ``--min-valid-frac`` are set to NaN so a std is never
+    which ignores no-data), and var = E[d^2] - E[d]^2 (population variance, ddof = 0), the same trick the
+    model-comparison notebook uses for the incidence angle. The fraction of 3 m pixels with valid depth is
+    averaged the same way, and coherence pixels below ``--min-valid-frac`` are set to NaN so a spread is never
     built from a few edge pixels.
 
 Assumptions
@@ -74,8 +84,19 @@ def make_template(template_zarr: str, epsg: int = DEFAULT_EPSG) -> xr.DataArray:
     return tmpl.rio.write_crs(crs)
 
 
-def depth_std(path: Path, template: xr.DataArray, min_valid_frac: float = 0.5) -> xr.DataArray:
-    """Std of the 3 m snow depth inside each template pixel (m). NaN where too little of the pixel has data."""
+PER_FLIGHT = ('mean_depth', 'std_depth', 'var_depth', 'rel_var_depth')
+STATIC = ('std_depth', 'var_depth', 'rel_var_depth')  # averaged over the flights into ``<name>_mean``
+UNITS = {'mean_depth': 'm', 'std_depth': 'm', 'var_depth': 'm2', 'rel_var_depth': '1'}
+
+
+def depth_stats(path: Path, template: xr.DataArray, min_valid_frac: float = 0.5,
+                min_mean_depth: float = 0.1) -> xr.Dataset:
+    """
+    Mean, std, variance and relative variance of the 3 m snow depth inside each template pixel.
+
+    Everything is NaN where too little of the pixel has data; the relative variance is also NaN where the mean
+    depth is below ``min_mean_depth`` (m).
+    """
     depth = rioxarray.open_rasterio(path, masked=True).squeeze(drop=True)
     depth = depth.where(depth >= 0).astype('float32')  # negative = no-data (-9999); NaN already is
     avg = dict(resampling=Resampling.average)
@@ -83,32 +104,43 @@ def depth_std(path: Path, template: xr.DataArray, min_valid_frac: float = 0.5) -
     mean_sq = (depth ** 2).rio.write_crs(depth.rio.crs).rio.reproject_match(template, **avg)
     valid = depth.notnull().astype('float32').rio.write_crs(depth.rio.crs).rio.reproject_match(template, **avg)
 
-    std = np.sqrt((mean_sq - mean ** 2).clip(min=0)).where(valid >= min_valid_frac)
-    return std.drop_vars('spatial_ref', errors='ignore').astype('float32')
+    enough = valid >= min_valid_frac
+    var = (mean_sq - mean ** 2).clip(min=0).where(enough)
+    out = xr.Dataset({
+        'mean_depth': mean.where(enough),
+        'std_depth': np.sqrt(var),
+        'var_depth': var,
+        'rel_var_depth': (var / mean ** 2).where(mean >= min_mean_depth),
+    })
+    return out.drop_vars('spatial_ref', errors='ignore').astype('float32')
 
 
 def build_std_cube(template: xr.DataArray, aso_dir: str = ASO_DIR, pattern: str = PATTERN,
-                   min_valid_frac: float = 0.5) -> xr.Dataset:
-    """One std map per flight plus the flight-average (the static map) and the number of flights behind it."""
-    dates, maps = [], []
+                   min_valid_frac: float = 0.5, min_mean_depth: float = 0.1) -> xr.Dataset:
+    """Per-flight maps, their flight-averages (the static maps) and the number of flights behind them."""
+    dates, flights = [], []
     for date, path in find_flights(aso_dir, pattern):
         logger.info('%s: %s', date.date(), path.name)
-        maps.append(depth_std(path, template, min_valid_frac))
+        flights.append(depth_stats(path, template, min_valid_frac, min_mean_depth))
         dates.append(date)
 
     # nanosecond times, because the zarr writer in this project expects datetime64[ns]
-    stack = xr.concat(maps, dim=pd.DatetimeIndex(dates, name='flight').astype('datetime64[ns]'))
-    cube = xr.Dataset({
-        'std_depth': stack,
-        'std_depth_mean': stack.mean('flight', skipna=True),
-        'n_flights': (('y', 'x'), stack.notnull().sum('flight').values.astype('int16')),  # plain array: no inherited NaN fill
-    })
-    cube['std_depth'].attrs = {'units': 'm', 'long_name': 'std of 3 m ASO snow depth inside each pixel, per flight'}
-    cube['std_depth_mean'].attrs = {'units': 'm', 'long_name': 'flight-averaged std of 3 m ASO snow depth'}
+    stack = xr.concat(flights, dim=pd.DatetimeIndex(dates, name='flight').astype('datetime64[ns]'))
+    cube = stack[list(PER_FLIGHT)]
+    for name in STATIC:
+        cube[f'{name}_mean'] = stack[name].mean('flight', skipna=True)
+    # plain array: no inherited NaN fill, which the int16 zarr writer rejects
+    cube['n_flights'] = (('y', 'x'), stack['std_depth'].notnull().sum('flight').values.astype('int16'))
+    for name in PER_FLIGHT:
+        cube[name].attrs = {'units': UNITS[name], 'long_name': f'{name} of 3 m ASO snow depth inside each pixel, per flight'}
+    for name in STATIC:
+        cube[f'{name}_mean'].attrs = {'units': UNITS[name], 'long_name': f'flight-averaged {name}'}
+
     cube = cube.rio.write_crs(template.rio.crs)
-    cube.attrs = {'crs': str(template.rio.crs), 'min_valid_frac': min_valid_frac, 'source': str(aso_dir),
-                  'flights': [str(d.date()) for d in dates],
-                  'note': 'population std (ddof=0) of snow DEPTH, not SWE; negative depths treated as no-data'}
+    cube.attrs = {'crs': str(template.rio.crs), 'min_valid_frac': min_valid_frac, 'min_mean_depth': min_mean_depth,
+                  'source': str(aso_dir), 'flights': [str(d.date()) for d in dates],
+                  'note': 'population (ddof=0) spread of snow DEPTH, not SWE; negative depths treated as no-data; '
+                          'rel_var_depth = var / mean^2'}
     return cube
 
 
@@ -125,14 +157,15 @@ def write_cube(cube: xr.Dataset, out_zarr: Path, out_tif_dir: Path) -> None:
     crs = cube.rio.crs
     dates = pd.DatetimeIndex(cube['flight'].values).strftime('%Y-%m-%d').tolist()
 
-    stack = cube['std_depth'].transpose('flight', 'y', 'x').rename(flight='band')
-    stack = stack.assign_coords(band=np.arange(1, len(dates) + 1)).rio.write_crs(crs)
-    path = out_tif_dir / 'std_depth.tif'
-    stack.rio.to_raster(path, compress='deflate')
-    with rasterio.open(path, 'r+') as dst:  # label each band with its flight date
-        dst.descriptions = tuple(dates)
+    for name in PER_FLIGHT:  # one multiband GeoTIFF per variable, one band per flight
+        stack = cube[name].transpose('flight', 'y', 'x').rename(flight='band')
+        stack = stack.assign_coords(band=np.arange(1, len(dates) + 1)).rio.write_crs(crs)
+        path = out_tif_dir / f'{name}.tif'
+        stack.rio.to_raster(path, compress='deflate')
+        with rasterio.open(path, 'r+') as dst:  # label each band with its flight date
+            dst.descriptions = tuple(dates)
 
-    for name in ('std_depth_mean', 'n_flights'):
+    for name in [f'{n}_mean' for n in STATIC] + ['n_flights']:
         cube[name].rio.write_crs(crs).rio.to_raster(out_tif_dir / f'{name}.tif', compress='deflate')
 
 
@@ -142,14 +175,16 @@ def main() -> None:
     ap.add_argument('--aso-dir', default=ASO_DIR)
     ap.add_argument('--pattern', default=PATTERN, help='glob under --aso-dir (default: %(default)s)')
     ap.add_argument('--min-valid-frac', type=float, default=0.5,
-                    help='share of 3 m pixels that must hold data for a std to be kept (default: %(default)s)')
+                    help='share of 3 m pixels that must hold data for a spread to be kept (default: %(default)s)')
+    ap.add_argument('--min-mean-depth', type=float, default=0.1,
+                    help='relative variance is NaN where the mean depth (m) is below this (default: %(default)s)')
     ap.add_argument('--epsg', type=int, default=DEFAULT_EPSG, help='fallback CRS if the template has none')
     ap.add_argument('--out-zarr', type=Path, default=Path('outputs/aso_depth_std.zarr'))
     ap.add_argument('--out-tif-dir', type=Path, default=Path('outputs/aso_depth_std'))
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 
-    cube = build_std_cube(make_template(a.template, a.epsg), a.aso_dir, a.pattern, a.min_valid_frac)
+    cube = build_std_cube(make_template(a.template, a.epsg), a.aso_dir, a.pattern, a.min_valid_frac, a.min_mean_depth)
     write_cube(cube, a.out_zarr, a.out_tif_dir)
     logger.info('wrote %s and %s', a.out_zarr, a.out_tif_dir)
 
